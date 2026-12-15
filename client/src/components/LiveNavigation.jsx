@@ -1,281 +1,419 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
+import axios from 'axios'
 
-function getIcon(instruction) {
-  if (!instruction) return '↑'
-  const text = instruction.toLowerCase()
-  if (text.includes('arrive') || text.includes('destination')) return '📍'
-  if (text.includes('depart') || text.includes('leave'))       return '🚀'
-  if (text.includes('roundabout'))   return '⟳'
-  if (text.includes('u-turn'))       return '⟳'
-  if (text.includes('sharp right'))  return '⬎'
-  if (text.includes('sharp left'))   return '⬏'
-  if (text.includes('slight right')) return '↗'
-  if (text.includes('slight left'))  return '↖'
-  if (text.includes('right'))        return '↱'
-  if (text.includes('left'))         return '↰'
-  if (text.includes('straight') || text.includes('continue')) return '↑'
-  return '↑'
-}
+const API = import.meta.env.VITE_API_URL || 'http://localhost:5000'
+const TOMTOM_KEY = import.meta.env.VITE_TOMTOM_KEY
 
-function getManeuverColor(instruction) {
-  if (!instruction) return '#6d28d9'
-  const t = instruction.toLowerCase()
-  if (t.includes('right'))  return '#0ea5e9'
-  if (t.includes('left'))   return '#f97316'
-  if (t.includes('arrive')) return '#22c55e'
-  if (t.includes('depart')) return '#6d28d9'
-  return '#6d28d9'
-}
-
-function formatDist(meters) {
-  if (!meters && meters !== 0) return ''
-  if (meters >= 1000) return `${(meters/1000).toFixed(1)} km`
-  if (meters >= 100)  return `${Math.round(meters/10)*10} m`
-  return `${Math.round(meters)} m`
-}
-
-function formatTime(seconds) {
-  if (!seconds) return ''
-  const h = Math.floor(seconds / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  if (h > 0) return `${h}h ${m}m`
-  return `${m} min`
-}
-
-function calcDistance(lat1, lon1, lat2, lon2) {
+// Calculate distance between 2 GPS points in meters
+const getDistance = (lat1, lng1, lat2, lng2) => {
   const R = 6371000
-  const dLat = (lat2-lat1) * Math.PI/180
-  const dLon = (lon2-lon1) * Math.PI/180
-  const a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*Math.sin(dLon/2)**2
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a))
+  const dLat = ((lat2 - lat1) * Math.PI) / 180
+  const dLng = ((lng2 - lng1) * Math.PI) / 180
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+    Math.cos((lat2 * Math.PI) / 180) *
+    Math.sin(dLng / 2) ** 2
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
 }
 
-function findNearestStepIndex(userLat, userLon, instructions) {
-  if (!instructions?.length || !userLat) return 0
-  let nearest = 0
-  let minDist = Infinity
-  instructions.forEach((step, i) => {
-    if (step.lat && step.lon) {
-      const d = calcDistance(userLat, userLon, step.lat, step.lon)
-      if (d < minDist) { minDist = d; nearest = i }
-    }
-  })
-  return nearest
+// Check if user deviated from route (> 50 meters from any point)
+const isOffRoute = (userLat, userLng, routePoints) => {
+  if (!routePoints?.length) return false
+  const minDist = Math.min(
+    ...routePoints.slice(0, 50).map(p =>
+      getDistance(userLat, userLng, p[0], p[1])
+    )
+  )
+  return minDist > 50
 }
 
-function calcSpeed(prevPos, currPos, deltaMs) {
-  if (!prevPos || !currPos || deltaMs <= 0) return 0
-  const dist = calcDistance(prevPos.lat, prevPos.lon, currPos.lat, currPos.lon)
-  return Math.round((dist / deltaMs) * 3600) // km/h
+// Parse TomTom instruction to direction icon
+const getDirectionIcon = (instruction = '') => {
+  const msg = instruction.toLowerCase()
+  if (msg.includes('turn right')) return '↱ Turn Right'
+  if (msg.includes('turn left')) return '↰ Turn Left'
+  if (msg.includes('slight right')) return '↗ Slight Right'
+  if (msg.includes('slight left')) return '↖ Slight Left'
+  if (msg.includes('sharp right')) return '⤵ Sharp Right'
+  if (msg.includes('sharp left')) return '⤴ Sharp Left'
+  if (msg.includes('u-turn') || msg.includes('uturn')) return '↩ U-Turn'
+  if (msg.includes('roundabout')) return '⟳ Roundabout'
+  if (msg.includes('keep right')) return '→ Keep Right'
+  if (msg.includes('keep left')) return '← Keep Left'
+  if (msg.includes('merge')) return '⇒ Merge'
+  if (msg.includes('exit')) return '⎋ Exit'
+  if (msg.includes('arrive') || msg.includes('destination')) return '🏁 Arrived'
+  if (msg.includes('depart') || msg.includes('head') || msg.includes('start')) return '▶ Start'
+  return '↑ Continue'
+}
+
+// Voice announcement
+const speak = (text) => {
+  if (!('speechSynthesis' in window)) return
+  window.speechSynthesis.cancel()
+  const utter = new SpeechSynthesisUtterance(text)
+  utter.lang = 'en-IN'
+  utter.rate = 0.9
+  utter.volume = 1
+  window.speechSynthesis.speak(utter)
 }
 
 export default function LiveNavigation({
-  instructions, userLocation, totalDistance, totalDuration, onClose, onZoomRequest
+  route,
+  source,
+  destination,
+  onClose,
+  onReroute,
+  onLocationUpdate
 }) {
-  const [currentStep, setCurrentStep]   = useState(0)
-  const [voiceOn,     setVoiceOn]       = useState(true)
-  const [arrived,     setArrived]       = useState(false)
-  const [speed,       setSpeed]         = useState(0)
-  const [distLeft,    setDistLeft]      = useState(null)
-  const [timeLeft,    setTimeLeft]      = useState(null)
-  const lastSpokenStep = useRef(-1)
-  const prevPosition   = useRef(null)
-  const prevTime       = useRef(null)
+  const [userPos, setUserPos] = useState(null)
+  const [currentStep, setCurrentStep] = useState(0)
+  const [steps, setSteps] = useState([])
+  const [distToNext, setDistToNext] = useState(null)
+  const [speed, setSpeed] = useState(0)
+  const [isRerouting, setIsRerouting] = useState(false)
+  const [rerouteCount, setRerouteCount] = useState(0)
+  const [arrived, setArrived] = useState(false)
+  const [weather, setWeather] = useState(null)
+  const [offRoute, setOffRoute] = useState(false)
 
-  const steps    = instructions || []
-  const step     = steps[currentStep]
-  const nextStep = steps[currentStep + 1]
-  const color    = getManeuverColor(step?.instruction)
+  const watchRef = useRef(null)
+  const lastAnnounceRef = useRef(-1)
+  const lastPosRef = useRef(null)
+  const lastRerouteRef = useRef(0)
 
-  // Auto-advance + speed + distance tracking
-  useEffect(() => {
-    if (!userLocation || !steps.length) return
+  // Fetch turn-by-turn instructions from TomTom
+  const fetchInstructions = useCallback(async (srcLat, srcLng, dstLat, dstLng, routeType = 'fastest') => {
+    try {
+      const res = await axios.get(
+        `https://api.tomtom.com/routing/1/calculateRoute/${srcLat},${srcLng}:${dstLat},${dstLng}/json`,
+        {
+          params: {
+            key: TOMTOM_KEY,
+            routeType,
+            traffic: true,
+            travelMode: 'car',
+            instructionsType: 'tagged',
+            language: 'en-GB',
+            computeTravelTimeFor: 'all'
+          }
+        }
+      )
+      const instructions = res.data.routes[0]?.guidance?.instructions || []
+      return instructions.map((inst, i) => ({
+        id: i,
+        message: inst.message || inst.combinedMessage || '',
+        point: inst.point,
+        routeOffsetInMeters: inst.routeOffsetInMeters || 0,
+        drivingSide: inst.drivingSide,
+        maneuver: inst.maneuver
+      }))
+    } catch (e) {
+      console.error('Instruction fetch error:', e.message)
+      return []
+    }
+  }, [])
 
-    // Calculate speed
+  // Fetch weather at destination
+  const fetchWeather = useCallback(async () => {
+    if (!destination?.lat) return
+    try {
+      const res = await axios.get(
+        `https://api.openweathermap.org/data/2.5/weather`,
+        {
+          params: {
+            lat: destination.lat,
+            lon: destination.lng,
+            appid: import.meta.env.VITE_WEATHER_KEY,
+            units: 'metric'
+          }
+        }
+      )
+      setWeather({
+        temp: Math.round(res.data.main.temp),
+        description: res.data.weather[0].description,
+        icon: res.data.weather[0].icon,
+        main: res.data.weather[0].main,
+        humidity: res.data.main.humidity,
+        windSpeed: res.data.wind.speed
+      })
+    } catch (e) {
+      console.error('Weather error:', e.message)
+    }
+  }, [destination])
+
+  // Re-route when user goes off track
+  const handleReroute = useCallback(async (lat, lng) => {
     const now = Date.now()
-    if (prevPosition.current && prevTime.current) {
-      const deltaMs = now - prevTime.current
-      const spd = calcSpeed(prevPosition.current, userLocation, deltaMs)
-      if (spd < 250) setSpeed(spd) // filter GPS noise
+    if (now - lastRerouteRef.current < 15000) return // Wait 15s between reroutes
+    lastRerouteRef.current = now
+
+    setIsRerouting(true)
+    setOffRoute(false)
+    speak('Recalculating route')
+
+    try {
+      const newInstructions = await fetchInstructions(
+        lat, lng,
+        destination.lat, destination.lng,
+        route?.type || 'fastest'
+      )
+      setSteps(newInstructions)
+      setCurrentStep(0)
+      setRerouteCount(prev => prev + 1)
+
+      if (onReroute) {
+        await onReroute({ lat, lng })
+      }
+
+      speak('New route found. ' + (newInstructions[0]?.message || ''))
+    } catch (e) {
+      console.error('Reroute error:', e)
+    } finally {
+      setIsRerouting(false)
     }
-    prevPosition.current = userLocation
-    prevTime.current = now
+  }, [destination, route, fetchInstructions, onReroute])
 
-    // Find nearest step
-    const nearest = findNearestStepIndex(userLocation.lat, userLocation.lon, steps)
-    if (nearest > currentStep) setCurrentStep(nearest)
-
-    // Remaining distance to destination
-    const lastStep = steps[steps.length - 1]
-    if (lastStep?.lat && lastStep?.lon) {
-      const remaining = calcDistance(userLocation.lat, userLocation.lon, lastStep.lat, lastStep.lon)
-      setDistLeft(remaining)
-      // Estimate time remaining (assume avg 40km/h in city)
-      setTimeLeft(Math.round(remaining / 40000 * 3600))
-      if (remaining < 50) setArrived(true)
-    }
-
-    // Request map zoom
-    if (onZoomRequest) onZoomRequest(userLocation, 17)
-
-  }, [userLocation])
-
-  // Voice announcement
+  // Initialize navigation
   useEffect(() => {
-    if (!voiceOn || !step || lastSpokenStep.current === currentStep) return
-    if (!window.speechSynthesis) return
-    lastSpokenStep.current = currentStep
-    window.speechSynthesis.cancel()
-    const distText = step.distance ? `In ${formatDist(step.distance)},` : ''
-    const msg = new SpeechSynthesisUtterance(`${distText} ${step.instruction || ''}`)
-    msg.lang  = 'en-IN'
-    msg.rate  = 0.95
-    msg.pitch = 1
-    window.speechSynthesis.speak(msg)
-  }, [currentStep, voiceOn])
+    // Load instructions
+    if (source?.lat && destination?.lat) {
+      fetchInstructions(source.lat, source.lng, destination.lat, destination.lng)
+        .then(inst => {
+          setSteps(inst)
+          if (inst[0]) speak('Starting navigation. ' + inst[0].message)
+        })
+    }
 
-  const distToNext = userLocation && step?.lat && step?.lon
-    ? calcDistance(userLocation.lat, userLocation.lon, step.lat, step.lon)
-    : null
+    // Fetch weather
+    fetchWeather()
 
-  if (!steps.length) return null
+    // Start GPS tracking
+    if (!navigator.geolocation) {
+      alert('GPS not supported on this device')
+      return
+    }
 
-  return (
-    <div style={{ position:'absolute', bottom:0, left:0, right:0, zIndex:9998, fontFamily:"'DM Sans','Segoe UI',sans-serif" }}>
-      <style>{`
-        @keyframes pulse-nav { 0%,100%{transform:scale(1)} 50%{transform:scale(1.05)} }
-        @keyframes slide-up  { from{transform:translateY(100%);opacity:0} to{transform:translateY(0);opacity:1} }
-      `}</style>
+    watchRef.current = navigator.geolocation.watchPosition(
+      (pos) => {
+        const { latitude: lat, longitude: lng, speed: spd } = pos.coords
 
-      {/* ── Arrived ── */}
-      {arrived ? (
-        <div style={{ background:'#6d28d9', padding:'28px 24px', textAlign:'center', animation:'slide-up 0.4s ease' }}>
-          <div style={{ fontSize:44, marginBottom:10 }}>🎉</div>
-          <div style={{ fontSize:24, fontWeight:800, color:'#fff', marginBottom:6 }}>You have arrived!</div>
-          <div style={{ fontSize:14, color:'rgba(255,255,255,0.7)', marginBottom:20 }}>You reached your destination</div>
-          <button onClick={onClose}
-            style={{ background:'rgba(255,255,255,0.2)', border:'1px solid rgba(255,255,255,0.3)', color:'#fff', padding:'12px 28px', borderRadius:24, cursor:'pointer', fontFamily:'inherit', fontWeight:700, fontSize:15 }}>
-            Done ✓
+        setUserPos({ lat, lng })
+        setSpeed(Math.round((spd || 0) * 3.6)) // m/s to km/h
+
+        if (onLocationUpdate) onLocationUpdate({ lat, lng })
+
+        // Check arrival at destination
+        if (destination?.lat) {
+          const distToDest = getDistance(lat, lng, destination.lat, destination.lng)
+          if (distToDest < 30) {
+            setArrived(true)
+            speak('You have arrived at your destination!')
+            navigator.geolocation.clearWatch(watchRef.current)
+            return
+          }
+        }
+
+        // Check off-route
+        if (route?.geometry) {
+          const off = isOffRoute(lat, lng, route.geometry)
+          if (off && !isRerouting) {
+            setOffRoute(true)
+            handleReroute(lat, lng)
+          }
+        }
+
+        // Update current step based on distance
+        setSteps(prevSteps => {
+          if (!prevSteps.length) return prevSteps
+
+          let nearestStep = currentStep
+          let minDist = Infinity
+
+          for (let i = currentStep; i < Math.min(prevSteps.length, currentStep + 5); i++) {
+            const step = prevSteps[i]
+            if (!step?.point) continue
+            const d = getDistance(lat, lng, step.point.latitude, step.point.longitude)
+            if (d < minDist) {
+              minDist = d
+              nearestStep = i
+            }
+          }
+
+          setDistToNext(Math.round(minDist))
+
+          // Advance step when within 20 meters
+          if (minDist < 20 && nearestStep < prevSteps.length - 1) {
+            const nextStep = nearestStep + 1
+            setCurrentStep(nextStep)
+
+            // Announce upcoming turn
+            if (lastAnnounceRef.current !== nextStep && prevSteps[nextStep]) {
+              lastAnnounceRef.current = nextStep
+              const dist = distToNext > 150 ? `In ${distToNext} meters, ` : 'Now, '
+              speak(dist + prevSteps[nextStep].message)
+            }
+          }
+
+          return prevSteps
+        })
+
+        lastPosRef.current = { lat, lng }
+      },
+      (err) => console.error('GPS error:', err.message),
+      {
+        enableHighAccuracy: true,
+        maximumAge: 1000,
+        timeout: 10000
+      }
+    )
+
+    return () => {
+      if (watchRef.current) navigator.geolocation.clearWatch(watchRef.current)
+      window.speechSynthesis?.cancel()
+    }
+  }, [source, destination, route])
+
+  const currentInstruction = steps[currentStep]
+  const nextInstruction = steps[currentStep + 1]
+  const remainingSteps = steps.length - currentStep - 1
+
+  if (arrived) {
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90">
+        <div className="bg-slate-900 border border-green-500/30 rounded-2xl p-8 text-center max-w-sm mx-4">
+          <div className="text-6xl mb-4">🏁</div>
+          <h2 className="text-2xl font-bold text-white mb-2">You've Arrived!</h2>
+          <p className="text-slate-400 mb-6">You have reached {destination?.name}</p>
+          <button
+            onClick={onClose}
+            className="w-full bg-green-500 hover:bg-green-400 text-white font-semibold py-3 rounded-xl"
+          >
+            End Navigation
           </button>
         </div>
-      ) : (
-        <div style={{ animation:'slide-up 0.3s ease' }}>
+      </div>
+    )
+  }
 
-          {/* ── Next step preview bar ── */}
-          {nextStep && (
-            <div style={{ background:'rgba(26,15,60,0.97)', backdropFilter:'blur(8px)', padding:'8px 20px', display:'flex', alignItems:'center', gap:12, borderTop:`2px solid ${color}30` }}>
-              <span style={{ fontSize:12, color:'rgba(255,255,255,0.5)', flexShrink:0 }}>Then</span>
-              <span style={{ fontSize:18, flexShrink:0 }}>{getIcon(nextStep.instruction)}</span>
-              <span style={{ fontSize:13, color:'rgba(255,255,255,0.8)', flex:1, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>
-                {nextStep.instruction}
-              </span>
-              {nextStep.distance && (
-                <span style={{ fontSize:12, color:'rgba(255,255,255,0.45)', flexShrink:0 }}>{formatDist(nextStep.distance)}</span>
-              )}
-            </div>
-          )}
+  return (
+    <div className="fixed bottom-0 left-0 right-0 z-50 pointer-events-none">
 
-          {/* ── Main navigation card ── */}
-          <div style={{ background:'#0f0a1e', padding:'14px 16px' }}>
-
-            {/* Top row — turn + instruction */}
-            <div style={{ display:'flex', alignItems:'center', gap:14, marginBottom:14 }}>
-
-              {/* Turn icon */}
-              <div style={{ width:64, height:64, borderRadius:18, background:`${color}20`, border:`2.5px solid ${color}60`, display:'flex', alignItems:'center', justifyContent:'center', fontSize:32, flexShrink:0, animation:'pulse-nav 2s ease-in-out infinite' }}>
-                {getIcon(step?.instruction)}
-              </div>
-
-              {/* Distance + instruction */}
-              <div style={{ flex:1, minWidth:0 }}>
-                {distToNext !== null && (
-                  <div style={{ fontSize:32, fontWeight:800, color:'#fff', lineHeight:1, marginBottom:4, letterSpacing:'-0.5px' }}>
-                    {formatDist(distToNext)}
-                  </div>
-                )}
-                <div style={{ fontSize:14, color:'rgba(255,255,255,0.9)', fontWeight:600, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>
-                  {step?.instruction}
-                </div>
-                {step?.name && (
-                  <div style={{ fontSize:11, color:'rgba(255,255,255,0.4)', marginTop:3, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>
-                    📍 {step.name}
-                  </div>
-                )}
-              </div>
-
-              {/* Controls column */}
-              <div style={{ display:'flex', flexDirection:'column', gap:6, flexShrink:0 }}>
-                <button
-                  onClick={() => { setVoiceOn(v => !v); if (voiceOn) window.speechSynthesis?.cancel() }}
-                  style={{ width:38, height:38, borderRadius:19, border:`1px solid ${voiceOn?color+'60':'rgba(255,255,255,0.15)'}`, background:voiceOn?`${color}30`:'rgba(255,255,255,0.08)', cursor:'pointer', fontSize:16, display:'flex', alignItems:'center', justifyContent:'center' }}
-                  title={voiceOn?'Mute voice':'Enable voice'}
-                >
-                  {voiceOn ? '🔊' : '🔇'}
-                </button>
-                <button
-                  onClick={onClose}
-                  style={{ width:38, height:38, borderRadius:19, border:'1px solid rgba(239,68,68,0.3)', background:'rgba(239,68,68,0.2)', cursor:'pointer', fontSize:14, display:'flex', alignItems:'center', justifyContent:'center', color:'#fca5a5' }}
-                  title="Stop navigation"
-                >
-                  ✕
-                </button>
-              </div>
-            </div>
-
-            {/* ── Bottom bar — speed + ETA + progress ── */}
-            <div style={{ display:'flex', alignItems:'center', gap:10 }}>
-
-              {/* Speed display */}
-              <div style={{ background:'rgba(255,255,255,0.06)', border:'1px solid rgba(255,255,255,0.1)', borderRadius:12, padding:'6px 12px', textAlign:'center', flexShrink:0, minWidth:64 }}>
-                <div style={{ fontSize:22, fontWeight:800, color:'#fff', lineHeight:1 }}>{speed}</div>
-                <div style={{ fontSize:9, color:'rgba(255,255,255,0.4)', marginTop:2 }}>km/h</div>
-              </div>
-
-              {/* Progress + ETA */}
-              <div style={{ flex:1 }}>
-                <div style={{ display:'flex', justifyContent:'space-between', marginBottom:5 }}>
-                  <span style={{ fontSize:11, color:'rgba(255,255,255,0.4)' }}>
-                    {currentStep+1}/{steps.length} steps
-                  </span>
-                  <div style={{ display:'flex', gap:10 }}>
-                    {distLeft !== null && (
-                      <span style={{ fontSize:11, color:'rgba(255,255,255,0.6)', fontWeight:600 }}>
-                        {formatDist(distLeft)} left
-                      </span>
-                    )}
-                    {timeLeft !== null && (
-                      <span style={{ fontSize:11, color:color, fontWeight:600 }}>
-                        ~{formatTime(timeLeft)}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div style={{ height:4, background:'rgba(255,255,255,0.08)', borderRadius:2 }}>
-                  <div style={{ height:4, width:`${((currentStep+1)/steps.length)*100}%`, background:`linear-gradient(90deg,${color},${color}cc)`, borderRadius:2, transition:'width 0.6s ease' }} />
-                </div>
-              </div>
-
-              {/* Prev / Next */}
-              <div style={{ display:'flex', gap:5, flexShrink:0 }}>
-                <button
-                  onClick={() => setCurrentStep(s => Math.max(0, s-1))}
-                  disabled={currentStep===0}
-                  style={{ padding:'7px 10px', borderRadius:8, border:'1px solid rgba(255,255,255,0.12)', background:'transparent', color:currentStep===0?'rgba(255,255,255,0.2)':'rgba(255,255,255,0.7)', cursor:currentStep===0?'default':'pointer', fontSize:12, fontFamily:'inherit' }}
-                >
-                  ‹
-                </button>
-                <button
-                  onClick={() => setCurrentStep(s => Math.min(steps.length-1, s+1))}
-                  disabled={currentStep===steps.length-1}
-                  style={{ padding:'7px 10px', borderRadius:8, border:`1px solid ${color}50`, background:`${color}20`, color:currentStep===steps.length-1?'rgba(255,255,255,0.2)':'#fff', cursor:currentStep===steps.length-1?'default':'pointer', fontSize:12, fontFamily:'inherit', fontWeight:700 }}
-                >
-                  ›
-                </button>
-              </div>
-            </div>
-          </div>
+      {/* Rerouting Banner */}
+      {isRerouting && (
+        <div className="pointer-events-auto mb-2 mx-4 bg-yellow-500 text-slate-900 font-semibold text-sm px-4 py-3 rounded-xl flex items-center gap-2 shadow-xl">
+          <div className="w-4 h-4 border-2 border-slate-900/30 border-t-slate-900 rounded-full animate-spin" />
+          Recalculating route... ({rerouteCount} reroutes)
         </div>
       )}
+
+      {/* Off Route Warning */}
+      {offRoute && !isRerouting && (
+        <div className="pointer-events-auto mb-2 mx-4 bg-red-500 text-white font-semibold text-sm px-4 py-3 rounded-xl shadow-xl">
+          ⚠️ Off route — recalculating...
+        </div>
+      )}
+
+      {/* Main Navigation Card */}
+      <div className="pointer-events-auto bg-slate-900 border-t border-slate-700 shadow-2xl">
+
+        {/* Current Instruction */}
+        <div className="bg-blue-600 px-4 py-4 flex items-center gap-4">
+          <div className="text-3xl font-bold text-white min-w-12 text-center">
+            {currentInstruction ? getDirectionIcon(currentInstruction.message).split(' ')[0] : '↑'}
+          </div>
+          <div className="flex-1">
+            <p className="text-white font-bold text-lg leading-tight">
+              {currentInstruction
+                ? getDirectionIcon(currentInstruction.message).split(' ').slice(1).join(' ')
+                : 'Follow the route'}
+            </p>
+            {distToNext !== null && (
+              <p className="text-blue-200 text-sm mt-0.5">
+                {distToNext > 1000
+                  ? `In ${(distToNext / 1000).toFixed(1)} km`
+                  : `In ${distToNext} m`}
+              </p>
+            )}
+          </div>
+          <div className="text-right">
+            <p className="text-blue-200 text-xs">Speed</p>
+            <p className="text-white font-bold text-xl">{speed}</p>
+            <p className="text-blue-200 text-xs">km/h</p>
+          </div>
+        </div>
+
+        {/* Next Instruction Preview */}
+        {nextInstruction && (
+          <div className="bg-slate-800 px-4 py-2.5 flex items-center gap-3 border-b border-slate-700">
+            <span className="text-slate-400 text-xs font-medium">THEN</span>
+            <span className="text-slate-300 text-sm">
+              {getDirectionIcon(nextInstruction.message)}
+            </span>
+          </div>
+        )}
+
+        {/* Stats Row */}
+        <div className="px-4 py-3 flex items-center justify-between">
+          <div className="flex items-center gap-4">
+            {/* Steps remaining */}
+            <div className="text-center">
+              <p className="text-white font-semibold text-sm">{remainingSteps}</p>
+              <p className="text-slate-500 text-xs">turns left</p>
+            </div>
+
+            {/* Weather at destination */}
+            {weather && (
+              <div className="flex items-center gap-2 bg-slate-800 rounded-xl px-3 py-1.5">
+                <img
+                  src={`https://openweathermap.org/img/wn/${weather.icon}.png`}
+                  alt="weather"
+                  className="w-6 h-6"
+                />
+                <div>
+                  <p className="text-white text-xs font-semibold">{weather.temp}°C</p>
+                  <p className="text-slate-400 text-xs capitalize">{weather.description}</p>
+                </div>
+                {(weather.main === 'Rain' || weather.main === 'Thunderstorm') && (
+                  <span className="text-yellow-400 text-xs font-medium">⚠️ Wet roads</span>
+                )}
+                {weather.main === 'Fog' && (
+                  <span className="text-yellow-400 text-xs font-medium">⚠️ Low visibility</span>
+                )}
+              </div>
+            )}
+          </div>
+
+          <button
+            onClick={() => {
+              speak('')
+              window.speechSynthesis?.cancel()
+              if (watchRef.current) navigator.geolocation.clearWatch(watchRef.current)
+              onClose()
+            }}
+            className="bg-red-500 hover:bg-red-400 text-white text-sm font-semibold px-4 py-2 rounded-xl transition-colors"
+          >
+            End
+          </button>
+        </div>
+
+        {/* Step List - collapsible */}
+        {steps.length > 0 && (
+          <div className="px-4 pb-3 max-h-32 overflow-y-auto border-t border-slate-700">
+            <p className="text-slate-500 text-xs py-2 font-medium">ALL TURNS</p>
+            {steps.slice(currentStep, currentStep + 5).map((step, i) => (
+              <div
+                key={step.id}
+                className={`flex items-center gap-3 py-1.5 text-sm ${i === 0 ? 'text-blue-400 font-medium' : 'text-slate-400'}`}
+              >
+                <span className="min-w-6 text-center">{getDirectionIcon(step.message).split(' ')[0]}</span>
+                <span className="truncate">{step.message || 'Continue'}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   )
 }

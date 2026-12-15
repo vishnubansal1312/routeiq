@@ -12,6 +12,7 @@ import CarbonFootprint   from '../components/CarbonFootprint'
 import AccidentHotspots, { HotspotsLayer } from '../components/AccidentHotspots'
 import LiveSharing, { SharedUsersLayer }    from '../components/LiveSharing'
 import LiveNavigation    from '../components/LiveNavigation'
+import { MAP_TILE_CONFIG } from '../config/map'
 
 const TOMTOM_KEY = 'hZ6CdVAUab6mNAKFG7tL2fuJiqoZzCQL'
 
@@ -519,9 +520,9 @@ export default function MapPage() {
 
         <MapContainer center={[20.5937, 78.9629]} zoom={5} style={{ height:'100%', width:'100%' }}>
           {navMode ? (
-            <TileLayer key="light" url="https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png" attribution='&copy; OpenStreetMap &copy; CARTO' maxZoom={20} />
+            <TileLayer key="light" {...MAP_TILE_CONFIG} />
           ) : (
-            <TileLayer key="dark" url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png" attribution='&copy; OpenStreetMap &copy; CARTO' />
+            <TileLayer key="dark" {...MAP_TILE_CONFIG} />
           )}
 
           {origin.lat && <Marker position={[origin.lat, origin.lon]} icon={greenIcon}><Popup><strong>{origin.label}</strong><br/>Origin</Popup></Marker>}

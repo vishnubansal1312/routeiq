@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet'
 import L from 'leaflet'
 import { Link } from 'react-router-dom'
+import { MAP_TILE_CONFIG } from '../config/map'
 
 function useIsMobile() {
   const [isMobile, setIsMobile] = useState(window.innerWidth < 768)
@@ -228,7 +229,7 @@ export default function Fleet() {
         {(!isMobile || showMap) && (
           <div style={{ flex:1, position:'relative', minWidth:0 }}>
             <MapContainer center={[22,78]} zoom={5} style={{ height:'100%', width:'100%' }}>
-              <TileLayer url="https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png" attribution='&copy; OpenStreetMap &copy; CARTO' />
+              <TileLayer {...MAP_TILE_CONFIG} />
               {vehicles.map(v => (
                 <Marker key={v.id} position={[v.lat, v.lon]} icon={createVehicleIcon(v.type, v.status)}
                   eventHandlers={{ click:() => setSelected(v.id) }}>
